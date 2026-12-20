@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=HK Live Wallpaper
+GenericName=Live Wallpaper Manager
+Comment=Images, GIFs and video as your desktop wallpaper, by HotShells WSP
+Exec=hk-live-wallpaper
+Icon=hk-live-wallpaper
+Terminal=false
+Categories=Graphics;Settings;DesktopSettings;
+Keywords=wallpaper;live wallpaper;video wallpaper;background;desktop;
+StartupWMClass=hk-live-wallpaper
+StartupNotify=true

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="net.hotshells.hk-live-wallpaper"
+          path="/net/hotshells/hk-live-wallpaper/">
+    <key name="enabled" type="b">
+      <default>false</default>
+      <summary>Live wallpaper enabled</summary>
+      <description>Whether the extension should show the live wallpaper surface. Written by the HK Live Wallpaper app via D-Bus; read by the extension across shell restarts.</description>
+    </key>
+    <key name="media-path" type="s">
+      <default>''</default>
+      <summary>Current media path</summary>
+      <description>Absolute path of the current wallpaper media inside the HK vault. Empty means no live wallpaper set.</description>
+    </key>
+    <key name="pause-on-fullscreen" type="b">
+      <default>true</default>
+      <summary>Pause on fullscreen</summary>
+      <description>Pause playback while a fullscreen window covers the monitor.</description>
+    </key>
+    <key name="pause-on-battery" type="b">
+      <default>true</default>
+      <summary>Pause on battery</summary>
+      <description>Pause playback while running on battery power.</description>
+    </key>
+    <key name="fps-cap" type="i">
+      <default>30</default>
+      <range min="1" max="60"/>
+      <summary>Frame rate cap</summary>
+      <description>Maximum frames per second for live wallpaper playback.</description>
+    </key>
+    <key name="saved-picture-uri" type="s"><default>''</default><summary>User wallpaper picture-uri saved before still-frame fallback</summary></key>
+    <key name="saved-picture-uri-dark" type="s"><default>''</default><summary>User wallpaper picture-uri-dark saved before still-frame fallback</summary></key>
+    <key name="saved-picture-options" type="s"><default>''</default><summary>User wallpaper picture-options saved before still-frame fallback</summary></key>
+    <key name="still-frame-path" type="s"><default>''</default><summary>Our still-frame file currently set as GNOME wallpaper, empty if none</summary></key>
+  </schema>
+</schemalist>

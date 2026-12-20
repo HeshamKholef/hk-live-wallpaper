@@ -1,0 +1,43 @@
+[package]
+name = "hk-gui"
+description = "HK Live Wallpaper desktop GUI (egui/eframe)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["gstreamer"]
+# Video poster-frame thumbnails via GStreamer. Requires system GStreamer
+# dev libraries on Linux (libgstreamer1.0-dev,
+# libgstreamer-plugins-base1.0-dev). Without it, video cards show an
+# honest labelled placeholder instead of a poster frame.
+gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
+
+[dependencies]
+hk-core.workspace = true
+# "clipboard" is required for Ctrl+V/C/X in text fields (Add URL,
+# search, playlist names): it pulls arboard + smithay-clipboard, and
+# with "wayland" also arboard/wayland-data-control. Without it typing
+# works but paste silently does nothing (Hesham, 2026-12-20).
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
+serde.workspace = true
+serde_json.workspace = true
+# Thumbnail decoding (image + GIF first frame / animated preview frames).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# Plain HTTP(S) download for Add URL. No web frontend, no browser engine.
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+gstreamer = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", optional = true }
+
+# Native file dialogs. Linux uses the xdg-desktop-portal backend (pure
+# Rust via ashpd, no GTK link dependency); Windows/macOS use their
+# native dialogs.
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+hk-host-linux = { path = "../hk-host-linux" }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.15"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+hk-host-windows = { path = "../hk-host-windows" }

@@ -1,0 +1,18 @@
+[package]
+name = "hk-core"
+description = "HK Live Wallpaper core: vault, SQLite metadata, playlists, backup/restore, platform traits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.11"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }

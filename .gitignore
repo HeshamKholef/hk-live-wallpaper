@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.orig
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local vault / test media — never commit user media
+*.hkvault
+/vault/
+/test-media/
+
+# GNOME extension build artefacts
+*.shell-extension.zip
+extension/schemas/gschemas.compiled
+
+# Packaging output
+/packaging/linux/*.deb
+/packaging/windows/*.exe
+/packaging/windows/*.msi
+/dist/
+
+# Logs / temp
+*.log
+/tmp/

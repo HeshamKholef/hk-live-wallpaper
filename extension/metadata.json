@@ -1,0 +1,17 @@
+{
+  "description": "Live wallpaper surface for HK Live Wallpaper by HotShells WSP. Launches hk-renderer via Meta.WaylandClient and adopts its window as a DESKTOP toplevel (behind icons, below panels); still-frame GNOME wallpaper fallback. GNOME 51 target.",
+  "name": "HK Live Wallpaper",
+  "settings-schema": "net.hotshells.hk-live-wallpaper",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "url": "https://www.hotshells.net",
+  "uuid": "hk-live-wallpaper@hotshells.net",
+  "version": 9
+}

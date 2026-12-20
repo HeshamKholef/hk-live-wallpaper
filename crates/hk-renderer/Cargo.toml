@@ -1,0 +1,24 @@
+[package]
+name = "hk-renderer"
+description = "HK Live Wallpaper isolated renderer process (GStreamer behind a feature flag)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Real GStreamer playback. Requires system GStreamer dev libraries
+# (libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev on Debian/Ubuntu).
+gstreamer = ["dep:gstreamer"]
+# GTK4 renderer window for the GNOME frame channel (M4, option A):
+# gtk4paintablesink paintable in a GtkPicture window the shell
+# extension clones into the background group. Requires libgtk-4-dev
+# and the gstreamer1.0-gtk4 plugin at runtime.
+gtk4-window = ["gstreamer", "dep:gtk4"]
+
+[dependencies]
+hk-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+gstreamer = { version = "0.25", optional = true }
+gtk4 = { version = "0.11", optional = true, default-features = false, features = ["v4_14"] }
