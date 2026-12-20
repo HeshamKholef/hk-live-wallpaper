@@ -23,6 +23,19 @@ Brand colours: charcoal `#17181c`, orange `#F26522`.
   layer yet).
 - **macOS: undecided.**
 
+## Download (v1.0.0)
+
+From [Releases](https://github.com/HeshamKholef/hk-live-wallpaper/releases):
+
+- **Linux (Debian/Ubuntu, amd64):** `hk-live-wallpaper_1.0.0_amd64.deb`
+  — `sudo apt install ./hk-live-wallpaper_1.0.0_amd64.deb`, log out/in,
+  `gnome-extensions enable hk-live-wallpaper@hotshells.net`, open the app.
+- **Linux tarball:** `hk-live-wallpaper-1.0.0-linux-x64.tar.gz` + `install.sh`.
+- **GNOME extension only:** `hk-live-wallpaper@hotshells.net.shell-extension.zip`.
+- **Windows (experimental):** `hk-live-wallpaper-1.0.0-windows-x64-experimental.zip`
+  — GUI/vault only; WorkerW wallpaper layer not implemented yet, unsigned
+  (SmartScreen may warn).
+
 
 ---
 
