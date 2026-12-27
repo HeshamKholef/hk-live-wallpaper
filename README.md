@@ -10,9 +10,9 @@
 
 Brand colours: charcoal `#17181c`, orange `#F26522`.
 
-![HK Live Wallpaper v2 running on Windows 11 — real screenshot](https://www.heshamkholef.com/uploads/optimized/hk-live-wallpaper-v2-20261227.webp)
+![HK Live Wallpaper v2 running on Windows 11 — real screenshot](https://www.heshamkholef.com/uploads/optimized/hk-live-wallpaper-v2-app-20261227.webp)
 
-*Real screenshot: HK Live Wallpaper v2 on Windows 11, video playing behind the desktop icons.*
+*Real screenshot: HK Live Wallpaper v2 on Windows 11, app window only.*
 
 ## Platform status (2026-12-27)
 
