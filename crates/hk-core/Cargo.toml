@@ -5,13 +5,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["vault"]
+# Vault = SQLite + .hkvault archive. Daemon/host builds disable it
+# so the Windows test build needs no C toolchain for bundled SQLite.
+vault = ["dep:rusqlite", "dep:zip"]
+
 [dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 sha2 = "0.11"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

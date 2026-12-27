@@ -120,6 +120,10 @@ pub struct HkApp {
     pub(crate) last_daemon_poll: Option<Instant>,
     /// Human playback state for the preview panel.
     pub(crate) playback_label: String,
+    /// True when the daemon reports paused (manual/fullscreen/battery).
+    pub(crate) playback_paused: bool,
+    /// Shared library folder text field (Linux Settings page).
+    pub(crate) library_dir_text: String,
     pub(crate) applying: bool,
 }
 
@@ -156,6 +160,18 @@ fn install_arabic_fallback(ctx: &egui::Context) {
         }
     }
     eprintln!("hk-gui: no system Arabic font found; Arabic text may show tofu");
+}
+
+#[cfg(target_os = "linux")]
+fn default_library_dir_text() -> String {
+    hk_host_linux::library::resolve_library_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_library_dir_text() -> String {
+    String::new()
 }
 
 impl HkApp {
@@ -201,6 +217,8 @@ impl HkApp {
             #[cfg(target_os = "linux")]
             last_daemon_poll: None,
             playback_label: "Playback: stopped".to_string(),
+            playback_paused: false,
+            library_dir_text: default_library_dir_text(),
             applying: false,
         };
         if let Some(err) = app.core.open_error().map(str::to_owned) {
@@ -302,7 +320,55 @@ impl HkApp {
     pub(crate) fn save_settings(&mut self) {
         if let Err(e) = self.core.save_settings(&self.settings) {
             self.set_status(true, format!("Could not save settings: {e}"));
+            return;
         }
+        // Push to the running daemon so pause-policy toggles apply
+        // to the current wallpaper immediately (Linux; no daemon =
+        // nothing playing, the saved settings apply next time).
+        #[cfg(target_os = "linux")]
+        {
+            if hk_host_linux::daemon::socket_path().exists() {
+                let settings = self.settings.clone();
+                std::thread::spawn(move || {
+                    let _ = hk_host_linux::daemon::request(serde_json::json!({
+                        "cmd": "update_settings",
+                        "settings": settings,
+                    }));
+                });
+            }
+        }
+    }
+
+    /// Persist the shared library folder choice (Linux config.json).
+    pub(crate) fn save_library_dir(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = self.library_dir_text.trim().to_string();
+            let result = hk_host_linux::library::load_config().and_then(|mut config| {
+                config.library_dir = if dir.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&dir))
+                };
+                hk_host_linux::library::save_config(&config)
+            });
+            match result {
+                Ok(()) => self.set_status(
+                    false,
+                    if dir.is_empty() {
+                        "Shared library folder reset to ~/HKMedia/LiveWallpaper".to_string()
+                    } else {
+                        format!("Shared library folder saved: {dir}")
+                    },
+                ),
+                Err(e) => self.set_status(true, format!("Could not save library folder: {e}")),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.set_status(
+            true,
+            "Shared library folder config is Linux-only".to_string(),
+        );
     }
 
     pub(crate) fn toggle_favorite(&mut self, wallpaper: &Wallpaper) {
@@ -314,7 +380,7 @@ impl HkApp {
 
     /// Resolve (display, monitor_index) for apply: selected display
     /// if known, else primary/first from the host. Never invented.
-    fn apply_display(&mut self) -> Result<(DisplayInfo, i32), String> {
+    pub(crate) fn apply_display(&mut self) -> Result<(DisplayInfo, i32), String> {
         if self.displays.is_none() {
             self.refresh_displays();
         }
@@ -522,6 +588,137 @@ impl HkApp {
         }
     }
 
+    /// Next wallpaper in the applied playlist / library folder.
+    pub(crate) fn next_wallpaper(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let tx = self.job_tx.clone();
+            self.applying = true;
+            self.busy = Some("Next wallpaper…".to_string());
+            std::thread::spawn(move || {
+                let result = daemon_request_ok(
+                    serde_json::json!({"cmd": "next"}),
+                    "daemon next failed (is a playlist or library folder playing?)",
+                );
+                let _ = tx.send(JobMsg::ApplyDone {
+                    is_error: result.is_err(),
+                    message: match result {
+                        Ok(label) => label,
+                        Err(e) => format!("Next failed: {e}"),
+                    },
+                });
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.set_status(
+            true,
+            "Next: desktop attach is implemented for Linux/GNOME; Windows is in progress."
+                .to_string(),
+        );
+    }
+
+    /// Manual pause/resume toggle (wins over fullscreen/battery).
+    pub(crate) fn toggle_pause(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let tx = self.job_tx.clone();
+            let paused = !self.playback_paused;
+            self.applying = true;
+            self.busy = Some(if paused { "Pausing…" } else { "Resuming…" }.to_string());
+            std::thread::spawn(move || {
+                let result = daemon_request_ok(
+                    serde_json::json!({"cmd": "pause", "paused": paused}),
+                    "daemon pause failed (is a wallpaper playing?)",
+                );
+                let _ = tx.send(JobMsg::ApplyDone {
+                    is_error: result.is_err(),
+                    message: match result {
+                        Ok(label) => label,
+                        Err(e) => format!("Pause/resume failed: {e}"),
+                    },
+                });
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.set_status(
+            true,
+            "Pause: desktop attach is implemented for Linux/GNOME; Windows is in progress."
+                .to_string(),
+        );
+    }
+
+    /// Play the shared library folder in place (no vault import):
+    /// scan, then apply as a playlist so Next/rotation work.
+    /// Rotation interval/shuffle come from the saved settings.
+    pub(crate) fn apply_library_folder(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let root = std::path::PathBuf::from(self.library_dir_text.trim());
+            if root.as_os_str().is_empty() {
+                self.set_status(true, "Set the shared library folder first".to_string());
+                return;
+            }
+            let (display, monitor_index) = match self.apply_display() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.set_status(true, format!("Play library folder: {e}"));
+                    return;
+                }
+            };
+            let tx = self.job_tx.clone();
+            let settings = self.settings.clone();
+            self.applying = true;
+            self.busy = Some("Scanning shared library folder…".to_string());
+            std::thread::spawn(move || {
+                let result = hk_host_linux::library::scan_library(&root).and_then(|scan| {
+                    if scan.items.is_empty() {
+                        return Err(hk_core::Error::InvalidInput(format!(
+                            "{} — nothing to play",
+                            scan.summary()
+                        )));
+                    }
+                    let summary = scan.summary();
+                    let items = scan.paths();
+                    hk_host_linux::daemon::ensure_daemon()?;
+                    let reply = hk_host_linux::daemon::request(serde_json::json!({
+                        "cmd": "apply_playlist",
+                        "items": items,
+                        "display": display,
+                        "monitor_index": monitor_index,
+                        "settings": settings,
+                    }))?;
+                    if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        Ok(format!(
+                            "Playing shared library folder ({summary}); \
+                             Next advances, Stop restores the static wallpaper"
+                        ))
+                    } else {
+                        Err(hk_core::Error::Unsupported(
+                            reply
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("daemon library apply failed")
+                                .to_string(),
+                        ))
+                    }
+                });
+                let _ = tx.send(JobMsg::ApplyDone {
+                    is_error: result.is_err(),
+                    message: match result {
+                        Ok(message) => message,
+                        Err(e) => format!("Play library folder failed: {e}"),
+                    },
+                });
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.set_status(
+            true,
+            "Shared library folder play is Linux/GNOME for now; Windows uses its own folder scan."
+                .to_string(),
+        );
+    }
+
     /// Poll the daemon for true playback state + queued events
     /// (rotation, pause, renderer death/breaker). Throttled; a
     /// missing daemon means stopped. Reopening the GUI therefore
@@ -544,6 +741,9 @@ impl HkApp {
             };
             if let Some(label) = reply.get("label").and_then(|v| v.as_str()) {
                 self.playback_label = label.to_string();
+            }
+            if let Some(paused) = reply.get("paused").and_then(|v| v.as_bool()) {
+                self.playback_paused = paused;
             }
             if let Some(events) = reply.get("events").and_then(|v| v.as_array()) {
                 for event in events {
@@ -738,8 +938,16 @@ impl HkApp {
                     self.busy = None;
                     if !is_error && message.starts_with("Stopped") {
                         self.playback_label = "Playback: stopped".to_string();
+                        self.playback_paused = false;
                     }
                     self.set_status(is_error, message);
+                }
+                JobMsg::LibraryFolderPicked { path } => {
+                    self.busy = None;
+                    if let Some(path) = path {
+                        self.library_dir_text = path.display().to_string();
+                        self.save_library_dir();
+                    }
                 }
                 JobMsg::RestorePathPicked { path } => match path {
                     Some(src) => {
@@ -1123,5 +1331,27 @@ impl eframe::App for HkApp {
             c.b() as f32 / 255.0,
             1.0,
         ]
+    }
+}
+
+/// Send one daemon command and return its status label on success.
+#[cfg(target_os = "linux")]
+fn daemon_request_ok(payload: serde_json::Value, fallback: &str) -> Result<String, String> {
+    if !hk_host_linux::daemon::socket_path().exists() {
+        return Err("HK daemon is not running; apply a wallpaper first".to_string());
+    }
+    let reply = hk_host_linux::daemon::request(payload).map_err(|e| e.to_string())?;
+    if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Ok(reply
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Playback updated")
+            .to_string())
+    } else {
+        Err(reply
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback)
+            .to_string())
     }
 }

@@ -66,6 +66,8 @@ pub enum JobMsg {
     RestorePathPicked { path: Option<PathBuf> },
     /// Apply/Stop/Apply-playlist finished on the host thread.
     ApplyDone { is_error: bool, message: String },
+    /// Shared-library folder picker result (Linux Settings).
+    LibraryFolderPicked { path: Option<PathBuf> },
 }
 
 fn outcome_message(name: &str, duplicate: bool) -> String {
@@ -344,5 +346,86 @@ pub fn spawn_restore_picker(tx: Sender<JobMsg>) {
             .add_filter("HK vault backup", &["hkvault"])
             .pick_file();
         let _ = tx.send(JobMsg::RestorePathPicked { path });
+    });
+}
+
+/// Scan the shared library folder and import every applyable file
+/// into the vault (hash-deduped, originals untouched). Linux only:
+/// the scan/config live in hk-host-linux.
+#[cfg(target_os = "linux")]
+pub fn spawn_library_import(tx: Sender<JobMsg>, vault_dir: PathBuf, root: PathBuf) {
+    std::thread::spawn(move || {
+        let scan = match hk_host_linux::library::scan_library(&root) {
+            Ok(scan) => scan,
+            Err(e) => {
+                let _ = tx.send(JobMsg::ImportDone {
+                    is_error: true,
+                    message: format!("Shared library scan failed: {e}"),
+                    refresh: false,
+                });
+                return;
+            }
+        };
+        if scan.items.is_empty() {
+            let _ = tx.send(JobMsg::ImportDone {
+                is_error: false,
+                message: format!("Shared library: {} — nothing to import", scan.summary()),
+                refresh: false,
+            });
+            return;
+        }
+        let core = CoreAdapter::open_at(vault_dir);
+        let total = scan.items.len();
+        let mut added = 0usize;
+        let mut duplicates = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for (index, item) in scan.items.iter().enumerate() {
+            let name = item
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.path.display().to_string());
+            let _ = tx.send(JobMsg::ImportProgress {
+                done: index,
+                total,
+                current: name.clone(),
+            });
+            match core.add_file_any(&item.path) {
+                Ok(outcome) => {
+                    if outcome.duplicate {
+                        duplicates += 1;
+                    } else {
+                        added += 1;
+                    }
+                }
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+        }
+        let mut message = format!(
+            "Shared library import: {added} added, {duplicates} already in the vault ({})",
+            scan.summary()
+        );
+        if !failures.is_empty() {
+            message.push_str(&format!(
+                ", {} failed ({})",
+                failures.len(),
+                failures.join("; ")
+            ));
+        }
+        let _ = tx.send(JobMsg::ImportDone {
+            is_error: !failures.is_empty() && added == 0,
+            message,
+            refresh: added > 0,
+        });
+    });
+}
+
+/// Native folder dialog for the shared library folder.
+pub fn spawn_library_folder_picker(tx: Sender<JobMsg>) {
+    std::thread::spawn(move || {
+        let path = rfd::FileDialog::new()
+            .set_title("Choose shared library folder (HKMedia/LiveWallpaper)")
+            .pick_folder();
+        let _ = tx.send(JobMsg::LibraryFolderPicked { path });
     });
 }

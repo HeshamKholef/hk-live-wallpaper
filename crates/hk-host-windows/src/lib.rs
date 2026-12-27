@@ -18,6 +18,18 @@
 use hk_core::traits::{DisplayInfo, HostCapabilities, WallpaperHost};
 use hk_core::{Error, Result};
 
+/// Instant restore of the user's static wallpaper.
+#[cfg(windows)]
+pub mod restore;
+/// Desktop slot discovery + surface attach (remake, M7Wall-adapted).
+/// Compiled on Windows only; live-desktop verification is gated —
+/// see docs/REMAKE-PLAN.md.
+#[cfg(windows)]
+pub mod shell;
+/// MF + D3D11 swapchain video (M7Wall-adapted).
+#[cfg(windows)]
+pub mod video;
+
 /// Windows host. Stateless in M1 (no surface is owned yet — see crate docs).
 #[derive(Debug, Default)]
 pub struct WindowsHost;
@@ -77,9 +89,11 @@ impl WallpaperHost for WindowsHost {
             // only true once a surface is actually parented (M5).
             behind_icons: false,
             hardware_decode: None,
-            notes: "M1 skeleton: WorkerW discovery and EnumDisplayMonitors \
-                    enumeration are implemented; parenting the renderer \
-                    surface into WorkerW lands in M5."
+            notes: "Remake Phase 1: 3-layout slot discovery (shell), \
+                    EnumDisplayMonitors with device names + per-monitor \
+                    DPI, instant-restore snapshot; daemon --check is \
+                    log-only. Behind-icons attach is Phase 2, gated on \
+                    a watched live test."
                 .to_string(),
         }
     }
@@ -123,8 +137,9 @@ mod win {
     use windows::core::{BOOL, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, SendMessageTimeoutW, SMTO_NORMAL,
     };
@@ -266,28 +281,50 @@ mod win {
         lparam: LPARAM,
     ) -> BOOL {
         let search = unsafe { &mut *(lparam.0 as *mut MonitorSearch) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        let mut info = MONITORINFOEXW {
+            monitorInfo: windows::Win32::Graphics::Gdi::MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
             ..Default::default()
         };
-        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            let rect = info.rcMonitor;
+        // SAFETY: info is sized via cbSize; GetMonitorInfoW fills it.
+        if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+            let rect = info.monitorInfo.rcMonitor;
             let index = search.displays.len() + 1;
+            // Real device name, e.g. \\.\DISPLAY1 (remake Phase 1).
+            let device_len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let device = String::from_utf16_lossy(&info.szDevice[..device_len]);
+            let (id, name) = if device.is_empty() {
+                (format!("monitor-{index}"), format!("Monitor {index}"))
+            } else {
+                (device.clone(), device)
+            };
+            // Per-monitor effective DPI; 96 = 100%. Fallback 1.0 is
+            // labelled by the value itself, never invented geometry.
+            let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+            let scale =
+                if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                    .is_ok()
+                    && dpi_x > 0
+                {
+                    f64::from(dpi_x) / 96.0
+                } else {
+                    1.0
+                };
             search.displays.push(DisplayInfo {
-                // MONITORINFO carries no device name (that needs
-                // MONITORINFOEXW); the index is labelled as such rather
-                // than inventing a device path.
-                id: format!("monitor-{index}"),
-                name: format!("Monitor {index}"),
+                id,
+                name,
                 width: (rect.right - rect.left).max(0) as u32,
                 height: (rect.bottom - rect.top).max(0) as u32,
-                // Per-monitor DPI needs GetDpiForMonitor (Shcore), not in
-                // the enabled feature set; 1.0 is "not queried", and M5
-                // must replace it before claiming scaled geometry.
-                scale: 1.0,
+                scale,
                 x: rect.left,
                 y: rect.top,
-                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+                primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             });
         }
         BOOL(1) // keep enumerating

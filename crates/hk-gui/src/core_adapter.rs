@@ -125,6 +125,12 @@ impl CoreAdapter {
         self.vault()?.add_file(path)
     }
 
+    /// Import one file of any supported kind (shared-library scan
+    /// import; the scan already classified it).
+    pub fn add_file_any(&self, path: &Path) -> Result<AddOutcome> {
+        self.vault()?.add_file(path)
+    }
+
     pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<()> {
         self.vault()?.set_favorite(id, favorite)
     }

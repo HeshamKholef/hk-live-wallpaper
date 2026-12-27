@@ -14,6 +14,9 @@ use hk_core::Settings;
 pub enum PauseReason {
     Fullscreen,
     Battery,
+    /// User pressed Pause (GUI/CLI); wins over the automatic
+    /// policy until the user resumes.
+    Manual,
 }
 
 impl PauseReason {
@@ -21,6 +24,7 @@ impl PauseReason {
         match self {
             PauseReason::Fullscreen => "fullscreen app in front",
             PauseReason::Battery => "on battery power",
+            PauseReason::Manual => "paused by you",
         }
     }
 }

@@ -10,3 +10,20 @@ Categories=Graphics;Settings;DesktopSettings;
 Keywords=wallpaper;live wallpaper;video wallpaper;background;desktop;
 StartupWMClass=hk-live-wallpaper
 StartupNotify=true
+Actions=Next;Pause;Resume;Stop;
+
+[Desktop Action Next]
+Name=Next wallpaper
+Exec=hk-live-wallpaper --next
+
+[Desktop Action Pause]
+Name=Pause wallpaper
+Exec=hk-live-wallpaper --pause
+
+[Desktop Action Resume]
+Name=Resume wallpaper
+Exec=hk-live-wallpaper --resume
+
+[Desktop Action Stop]
+Name=Stop wallpaper
+Exec=hk-live-wallpaper --stop

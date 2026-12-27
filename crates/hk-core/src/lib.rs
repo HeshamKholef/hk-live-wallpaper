@@ -18,15 +18,20 @@
 //! Thumbnail *paths* are reserved (`thumbs/<sha256>.jpg`); decoding and
 //! caching live in the GUI crate (M2) so hk-core stays codec-free.
 
+#[cfg(feature = "vault")]
 pub mod archive;
+pub mod cover;
 pub mod error;
+pub mod governor;
 pub mod media;
 pub mod rotation;
 pub mod settings;
 pub mod shuffle;
 pub mod traits;
+#[cfg(feature = "vault")]
 pub mod vault;
 
+#[cfg(feature = "vault")]
 pub use archive::{
     ImportReport, Manifest, ManifestPlaylist, ManifestWallpaper, HKVAULT_FORMAT_VERSION,
     MANIFEST_NAME,
@@ -39,6 +44,7 @@ pub use shuffle::{next_shuffled, ShuffleBag, XorShift64};
 pub use traits::{
     DisplayInfo, HostCapabilities, MediaRenderer, RendererHealth, RendererState, WallpaperHost,
 };
+#[cfg(feature = "vault")]
 pub use vault::{sha256_bytes, sha256_file, sha256_reader, Vault};
 
 /// Product name, for UI/about surfaces.

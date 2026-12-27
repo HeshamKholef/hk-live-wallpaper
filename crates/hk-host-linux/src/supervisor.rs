@@ -67,6 +67,7 @@ pub struct Supervisor {
     on_battery: bool,
     last_battery_check: Instant,
     paused_reason: Option<PauseReason>,
+    manual_pause: bool,
     announced_decode: String,
     last_renderer_state: String,
     last_status_check: Instant,
@@ -118,6 +119,7 @@ impl Supervisor {
             on_battery: false,
             last_battery_check: Instant::now() - Duration::from_secs(60),
             paused_reason: None,
+            manual_pause: false,
             announced_decode: String::new(),
             last_renderer_state: String::new(),
             last_status_check: Instant::now(),
@@ -127,6 +129,9 @@ impl Supervisor {
 
     pub fn update_settings(&mut self, settings: Settings) {
         self.settings = settings;
+        // A pause-policy toggle in the GUI takes effect on the
+        // running wallpaper now, not at the next Apply.
+        self.evaluate_pause();
     }
 
     pub fn is_active(&self) -> bool {
@@ -135,6 +140,67 @@ impl Supervisor {
 
     pub fn current_media(&self) -> Option<&Path> {
         self.current_media.as_deref()
+    }
+
+    pub fn playlist_len(&self) -> usize {
+        self.playlist.len()
+    }
+
+    /// 0-based index into the applied playlist, if one is applied.
+    pub fn playlist_index(&self) -> Option<usize> {
+        (!self.playlist.is_empty()).then_some(self.playlist_index)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_reason.is_some()
+    }
+
+    pub fn paused_reason(&self) -> Option<PauseReason> {
+        self.paused_reason
+    }
+
+    pub fn is_manual_pause(&self) -> bool {
+        self.manual_pause
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Advance to the next playlist item now (GUI/CLI Next).
+    /// Shuffle-aware; resets the rotation timer so a timed switch
+    /// does not immediately follow a manual one. A single applied
+    /// wallpaper has no "next" — that is a typed error, not a
+    /// silent re-apply of the same file.
+    pub fn next(&mut self) -> Result<PathBuf> {
+        if !self.active || self.playlist.len() <= 1 {
+            return Err(Error::InvalidInput(
+                "no playlist is playing; apply a playlist or the shared                  library folder first, then Next can advance it"
+                    .to_string(),
+            ));
+        }
+        self.playlist_index = self.next_playlist_index(false);
+        let next = self.playlist[self.playlist_index].clone();
+        self.rotation.mark_switched(unix_now());
+        self.show(&next)?;
+        self.events.push(SupervisorEvent::Rotated {
+            media: next.clone(),
+        });
+        Ok(next)
+    }
+
+    /// Manual pause/resume (GUI/CLI). Manual pause wins over the
+    /// fullscreen/battery policy and survives Next/rotation until
+    /// resumed or stopped.
+    pub fn set_manual_pause(&mut self, paused: bool) -> Result<()> {
+        if !self.active {
+            return Err(Error::InvalidInput(
+                "nothing is playing; apply a wallpaper before pausing".to_string(),
+            ));
+        }
+        self.manual_pause = paused;
+        self.evaluate_pause();
+        Ok(())
     }
 
     fn client(&mut self) -> Result<&ExtensionClient> {
@@ -285,6 +351,15 @@ impl Supervisor {
             decode_path,
         });
         self.paused_reason = None;
+        // Fresh inputs, not stale defaults: applying while a
+        // fullscreen app is already in front (or already on
+        // battery) must pause immediately, not at the next signal.
+        self.on_battery = on_battery();
+        if let Ok(status) = self.client().and_then(|c| c.status()) {
+            if let Some(fullscreen) = status.get("fullscreen").and_then(|v| v.as_bool()) {
+                self.fullscreen = fullscreen;
+            }
+        }
         self.evaluate_pause();
         Ok(())
     }
@@ -352,6 +427,7 @@ impl Supervisor {
         self.active = false;
         self.current_media = None;
         self.paused_reason = None;
+        self.manual_pause = false;
         self.last_renderer_state = String::new();
         let monitor = self.monitor_index;
         if self.client.is_some() {
@@ -365,7 +441,11 @@ impl Supervisor {
             return;
         }
         let policy = PausePolicy::from_settings(&self.settings);
-        let desired = policy.evaluate(self.fullscreen, self.on_battery);
+        let desired = if self.manual_pause {
+            Some(PauseReason::Manual)
+        } else {
+            policy.evaluate(self.fullscreen, self.on_battery)
+        };
         if desired == self.paused_reason {
             return;
         }
@@ -397,6 +477,12 @@ impl Supervisor {
         let Ok(status) = self.client().and_then(|c| c.status()) else {
             return;
         };
+        if let Some(fullscreen) = status.get("fullscreen").and_then(|v| v.as_bool()) {
+            // Status is the extension's current truth; the signal
+            // is only a fast path. This covers apply-while-
+            // fullscreen and a listener that died with the bus.
+            self.fullscreen = fullscreen;
+        }
         let state = status
             .get("rendererState")
             .and_then(|v| v.as_str())
@@ -544,4 +630,40 @@ fn still_frame_for(media: &Path, display: &DisplayInfo) -> Result<PathBuf> {
     std::fs::rename(&tmp, &out)
         .map_err(|e| Error::Unsupported(format!("still frame rename: {e}")))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_and_pause_without_playlist_are_typed_errors() {
+        let mut supervisor = Supervisor::new(Settings::default());
+        match supervisor.next() {
+            Err(Error::InvalidInput(msg)) => assert!(msg.contains("no playlist")),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert!(matches!(
+            supervisor.set_manual_pause(true),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(!supervisor.is_paused());
+        assert_eq!(supervisor.playlist_len(), 0);
+        assert_eq!(supervisor.playlist_index(), None);
+    }
+
+    #[test]
+    fn playlist_index_wraps_in_order() {
+        let mut supervisor = Supervisor::new(Settings::default());
+        supervisor.playlist = vec![
+            PathBuf::from("/a.mp4"),
+            PathBuf::from("/b.mp4"),
+            PathBuf::from("/c.mp4"),
+        ];
+        assert_eq!(supervisor.next_playlist_index(true), 0);
+        supervisor.playlist_index = 0;
+        assert_eq!(supervisor.next_playlist_index(false), 1);
+        supervisor.playlist_index = 2;
+        assert_eq!(supervisor.next_playlist_index(false), 0);
+    }
 }

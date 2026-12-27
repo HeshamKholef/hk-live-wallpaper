@@ -1774,7 +1774,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hk-core"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1785,8 +1785,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-daemon"
+version = "2.0.0"
+dependencies = [
+ "eframe",
+ "hk-core",
+ "hk-host-windows",
+ "rfd",
+ "windows",
+]
+
+[[package]]
 name = "hk-gui"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "eframe",
  "gstreamer",
@@ -1803,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "hk-host-linux"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "hk-core",
  "serde",
@@ -1813,15 +1824,16 @@ dependencies = [
 
 [[package]]
 name = "hk-host-windows"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "hk-core",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
 name = "hk-renderer"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "gstreamer",
  "gtk4",

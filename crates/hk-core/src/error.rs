@@ -13,6 +13,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// SQLite failure from the vault database.
+    #[cfg(feature = "vault")]
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
@@ -53,6 +54,7 @@ pub enum Error {
     HashMismatch { expected: String, actual: String },
 }
 
+#[cfg(feature = "vault")]
 impl From<zip::result::ZipError> for Error {
     fn from(err: zip::result::ZipError) -> Self {
         Error::Archive(err.to_string())

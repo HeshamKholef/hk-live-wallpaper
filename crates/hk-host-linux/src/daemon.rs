@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 use hk_core::{DisplayInfo, Error, Result, Settings};
 use serde::{Deserialize, Serialize};
 
+use crate::autostart;
 use crate::extension_client::ExtensionClient;
+use crate::library;
 use crate::supervisor::{Supervisor, SupervisorEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +49,17 @@ enum Request {
     },
     Stop,
     Status,
+    /// Advance the applied playlist / shared-library folder.
+    Next,
+    /// Manual pause/resume (wins over fullscreen/battery policy).
+    Pause {
+        paused: bool,
+    },
+    /// Push new settings to the running supervisor (pause policy
+    /// toggles take effect without re-applying).
+    UpdateSettings {
+        settings: Settings,
+    },
 }
 
 /// Persisted assignment for login restore.
@@ -97,15 +110,6 @@ fn assignment_path() -> PathBuf {
     data_dir().join("assignment.json")
 }
 
-fn autostart_path() -> PathBuf {
-    let config = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|d| !d.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    config.join("autostart/hk-live-wallpaper.desktop")
-}
-
 fn persist_assignment(assignment: &Assignment) {
     let path = assignment_path();
     if let Some(parent) = path.parent() {
@@ -123,27 +127,24 @@ fn persist_assignment(assignment: &Assignment) {
 }
 
 fn write_autostart() {
+    // Respect an explicit opt-out (Settings -> autostart off):
+    // Apply must not silently recreate an entry the user removed.
+    match library::load_config() {
+        Ok(config) if config.autostart == Some(false) => return,
+        Ok(_) => {}
+        Err(e) => eprintln!("hk-daemon: config unreadable, autostart left as-is: {e}"),
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let path = autostart_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=HK Live Wallpaper\n\
-         Comment=Restore the live wallpaper on login\n\
-         Exec=\"{}\" --daemon --restore\nX-GNOME-Autostart-enabled=true\n",
-        exe.display()
-    );
-    if let Err(e) = fs::write(&path, entry) {
+    if let Err(e) = autostart::enable(&exe) {
         eprintln!("hk-daemon: could not write autostart entry: {e}");
     }
 }
 
 fn clear_persisted() {
     let _ = fs::remove_file(assignment_path());
-    let _ = fs::remove_file(autostart_path());
+    let _ = autostart::disable();
 }
 
 fn load_assignment() -> Option<Assignment> {
@@ -278,12 +279,20 @@ fn event_json(event: &SupervisorEvent) -> serde_json::Value {
 
 fn status_json(supervisor: &Supervisor, events: &[SupervisorEvent]) -> serde_json::Value {
     let label = if supervisor.is_active() {
-        match supervisor.current_media() {
-            Some(media) => format!(
-                "Playback: playing {}",
-                media.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            None => "Playback: playing".to_string(),
+        let name = supervisor
+            .current_media()
+            .map(|media| {
+                media
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        match supervisor.paused_reason() {
+            Some(reason) => format!("Playback: paused ({}) {name}", reason.label()),
+            None if name.is_empty() => "Playback: playing".to_string(),
+            None => format!("Playback: playing {name}"),
         }
     } else {
         "Playback: stopped".to_string()
@@ -291,6 +300,12 @@ fn status_json(supervisor: &Supervisor, events: &[SupervisorEvent]) -> serde_jso
     serde_json::json!({
         "ok": true,
         "active": supervisor.is_active(),
+        "paused": supervisor.is_paused(),
+        "manual_pause": supervisor.is_manual_pause(),
+        "fullscreen": supervisor.is_fullscreen(),
+        "playlist_len": supervisor.playlist_len(),
+        "playlist_index": supervisor.playlist_index(),
+        "autostart": autostart::is_enabled(),
         "media": supervisor.current_media().map(|p| p.to_string_lossy().into_owned()),
         "label": label,
         "daemon_pid": std::process::id(),
@@ -339,6 +354,15 @@ pub fn run_daemon(restore: bool) -> i32 {
         std::process::id()
     );
 
+    if restore && load_assignment().is_none() {
+        // Autostart entry exists but nothing was ever applied (or
+        // Stop cleared it): there is nothing to restore, so do
+        // not idle as a daemon for the whole session.
+        eprintln!("hk-daemon: --restore with no saved assignment; exiting");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(dir.join("daemon.pid"));
+        return 0;
+    }
     let mut supervisor = Supervisor::new(Settings::default());
     let mut pending_events: Vec<SupervisorEvent> = Vec::new();
     // Login restore: extension may take a few seconds to load, so
@@ -485,6 +509,49 @@ pub fn run_daemon(restore: bool) -> i32 {
                             ),
                         }
                     }
+                    Ok(Request::Next) => {
+                        let reply = match supervisor.next() {
+                            Ok(media) => {
+                                // Persist the advanced item first so
+                                // login restore resumes from here,
+                                // keeping the full playlist order.
+                                if let Some(mut assignment) = load_assignment() {
+                                    if assignment.items.len() > 1 {
+                                        if let Some(pos) =
+                                            assignment.items.iter().position(|i| i == &media)
+                                        {
+                                            assignment.items.rotate_left(pos);
+                                            persist_assignment(&assignment);
+                                        }
+                                    }
+                                }
+                                status_json(&supervisor, &[])
+                            }
+                            Err(e) => {
+                                serde_json::json!({"ok": false, "error": e.to_string()})
+                            }
+                        };
+                        (reply, false)
+                    }
+                    Ok(Request::Pause { paused }) => {
+                        let reply = match supervisor.set_manual_pause(paused) {
+                            Ok(()) => status_json(&supervisor, &[]),
+                            Err(e) => {
+                                serde_json::json!({"ok": false, "error": e.to_string()})
+                            }
+                        };
+                        (reply, false)
+                    }
+                    Ok(Request::UpdateSettings { settings }) => {
+                        supervisor.update_settings(settings.clone());
+                        // Keep the saved assignment in sync so login
+                        // restore uses the new pause policy too.
+                        if let Some(mut assignment) = load_assignment() {
+                            assignment.settings = settings;
+                            persist_assignment(&assignment);
+                        }
+                        (status_json(&supervisor, &[]), false)
+                    }
                     Ok(Request::Stop) => {
                         let result = supervisor.stop();
                         clear_persisted();
@@ -551,6 +618,10 @@ mod tests {
         assert!(matches!(back, Request::ApplySingle { .. }));
         let status: Request = serde_json::from_str(r#"{"cmd":"status"}"#).unwrap();
         assert!(matches!(status, Request::Status));
+        let next: Request = serde_json::from_str(r#"{"cmd":"next"}"#).unwrap();
+        assert!(matches!(next, Request::Next));
+        let pause: Request = serde_json::from_str(r#"{"cmd":"pause","paused":true}"#).unwrap();
+        assert!(matches!(pause, Request::Pause { paused: true }));
     }
 
     #[test]

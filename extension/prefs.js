@@ -84,9 +84,17 @@ export default class HKLiveWallpaperPreferences extends ExtensionPreferences {
         openRow.activatable_widget = openButton;
         appGroup.add(openRow);
 
-        // --- Behaviour toggles (schema) ------------------------
+        // --- Behaviour (owned by the app, not this schema) -----
+        // Pause/fps policy lives in the vault settings and is
+        // enforced by the daemon supervisor; the extension only
+        // reports fullscreen and obeys SetPaused. These schema
+        // keys are kept for compatibility but are NOT read, so the
+        // rows are disabled instead of pretending to control it.
         const behaviourGroup = new Adw.PreferencesGroup({
             title: 'Behaviour',
+            description: 'Set in HK Live Wallpaper: Performance page ' +
+                '(pause on fullscreen/battery, frame-rate cap). ' +
+                'Changes apply to the playing wallpaper immediately.',
         });
         page.add(behaviourGroup);
 
@@ -94,16 +102,14 @@ export default class HKLiveWallpaperPreferences extends ExtensionPreferences {
             title: 'Pause on fullscreen',
             subtitle: 'Pause playback while a fullscreen window covers the monitor',
         });
-        settings.bind('pause-on-fullscreen', pauseFullscreen, 'active',
-            Gio.SettingsBindFlags.DEFAULT);
+        pauseFullscreen.sensitive = false;
         behaviourGroup.add(pauseFullscreen);
 
         const pauseBattery = new Adw.SwitchRow({
             title: 'Pause on battery',
             subtitle: 'Pause playback while running on battery power',
         });
-        settings.bind('pause-on-battery', pauseBattery, 'active',
-            Gio.SettingsBindFlags.DEFAULT);
+        pauseBattery.sensitive = false;
         behaviourGroup.add(pauseBattery);
 
         const fpsRow = new Adw.SpinRow({
@@ -116,8 +122,7 @@ export default class HKLiveWallpaperPreferences extends ExtensionPreferences {
                 value: settings.get_int('fps-cap'),
             }),
         });
-        settings.bind('fps-cap', fpsRow, 'value',
-            Gio.SettingsBindFlags.DEFAULT);
+        fpsRow.sensitive = false;
         behaviourGroup.add(fpsRow);
 
     }

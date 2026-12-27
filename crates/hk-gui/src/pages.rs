@@ -337,6 +337,9 @@ impl HkApp {
             );
             ui.add_space(14.0);
 
+            #[cfg(target_os = "linux")]
+            self.linux_parity_section(ui);
+
             widgets::section_heading(ui, "Backup & restore");
             ui.label(
                 RichText::new(
@@ -437,5 +440,109 @@ impl HkApp {
                 .color(theme::MUTED),
             );
         });
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl HkApp {
+    /// Shared library folder + autostart (Linux parity with the
+    /// Windows E:\HKMedia\LiveWallpaper folder; docs/LINUX-PARITY.md).
+    pub(crate) fn linux_parity_section(&mut self, ui: &mut egui::Ui) {
+        widgets::section_heading(ui, "Shared library folder");
+        ui.label(
+            RichText::new(
+                "Linux equivalent of E:\\HKMedia\\LiveWallpaper. Default \
+                 ~/HKMedia/LiveWallpaper; point it at a mounted shared \
+                 drive to use the same folder as Windows. Scan is \
+                 read-only; import copies into the vault (deduped), \
+                 Play runs the folder in place as a playlist.",
+            )
+            .size(12.0)
+            .color(theme::MUTED),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_dir_text)
+                    .id(egui::Id::unique("hk_library_dir"))
+                    .hint_text("~/HKMedia/LiveWallpaper")
+                    .desired_width(420.0),
+            );
+            if ui.button("Browse…").clicked() {
+                self.busy = Some("Choose shared library folder…".to_string());
+                jobs::spawn_library_folder_picker(self.job_tx.clone());
+            }
+            if ui.button("Save folder").clicked() {
+                self.save_library_dir();
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Scan & import into vault").clicked() {
+                let root = std::path::PathBuf::from(self.library_dir_text.trim());
+                self.busy = Some("Scanning shared library folder…".to_string());
+                jobs::spawn_library_import(
+                    self.job_tx.clone(),
+                    self.core.vault_dir().clone(),
+                    root,
+                );
+            }
+            if ui.button("Play folder").clicked() {
+                self.apply_library_folder();
+            }
+            if ui.button("Next").clicked() {
+                self.next_wallpaper();
+            }
+        });
+        ui.add_space(14.0);
+
+        widgets::section_heading(ui, "Login autostart");
+        let mut autostart_on = hk_host_linux::autostart::is_enabled();
+        if ui
+            .checkbox(&mut autostart_on, "Restore the applied wallpaper on login")
+            .changed()
+        {
+            self.set_autostart(autostart_on);
+        }
+        ui.label(
+            RichText::new(
+                "Per-user XDG autostart entry (hk-gui --daemon --restore). \
+                 Apply writes it, Stop removes it with the saved \
+                 assignment. Turning it off here also stops Apply from \
+                 recreating it.",
+            )
+            .size(12.0)
+            .color(theme::MUTED),
+        );
+        ui.add_space(14.0);
+    }
+
+    fn set_autostart(&mut self, enabled: bool) {
+        let result = hk_host_linux::library::load_config().and_then(|mut config| {
+            config.autostart = Some(enabled);
+            hk_host_linux::library::save_config(&config)
+        });
+        if let Err(e) = result {
+            self.set_status(true, format!("Could not save autostart preference: {e}"));
+            return;
+        }
+        let result = if enabled {
+            std::env::current_exe()
+                .map_err(|e| hk_core::Error::Unsupported(e.to_string()))
+                .and_then(|exe| hk_host_linux::autostart::enable(&exe).map(|_| ()))
+        } else {
+            hk_host_linux::autostart::disable()
+        };
+        match result {
+            Ok(()) => self.set_status(
+                false,
+                if enabled {
+                    "Login autostart on — the applied wallpaper will restore on login".to_string()
+                } else {
+                    "Login autostart off".to_string()
+                },
+            ),
+            Err(e) => self.set_status(true, format!("Autostart change failed: {e}")),
+        }
     }
 }

@@ -14,8 +14,10 @@
 //!   extension is absent or does not confirm rendering, the
 //!   renderer is killed and a typed error is returned.
 
+pub mod autostart;
 pub mod daemon;
 pub mod extension_client;
+pub mod library;
 pub mod pause;
 pub mod supervisor;
 
@@ -70,6 +72,20 @@ impl LinuxHost {
 
     pub fn is_active(&self) -> bool {
         self.supervisor.is_active()
+    }
+
+    /// Advance the applied playlist/library folder (Next).
+    pub fn next(&mut self) -> Result<PathBuf> {
+        self.supervisor.next()
+    }
+
+    /// Manual pause/resume; wins over fullscreen/battery policy.
+    pub fn set_manual_pause(&mut self, paused: bool) -> Result<()> {
+        self.supervisor.set_manual_pause(paused)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.supervisor.is_paused()
     }
 }
 

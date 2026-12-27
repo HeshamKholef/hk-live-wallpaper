@@ -1,7 +1,11 @@
 # Packaging — Linux (.deb)
 
-> Status: **plan for M6**. No `.deb` is produced yet. This document is
-> the spec the packaging work will implement and test against.
+> Status: `build-deb.sh` in this directory builds the `.deb` today
+> (manual `dpkg-deb` staging). The cargo-deb plan below remains the
+> M6 alternative; the layout contract is the same either way.
+> Behaviour parity (shared library folder, play/stop/next/pause,
+> autostart) is documented in `docs/LINUX-PARITY.md`, which the
+> `.deb` ships in `/usr/share/doc/hk-live-wallpaper/`.
 
 Made with ❤️ by [HotShells WSP](https://www.hotshells.net)
 
@@ -27,10 +31,10 @@ contract either way.
 
 ```
 hk-live-wallpaper_<version>_amd64.deb
-  usr/bin/hk-live-wallpaper                     GUI + supervisor binary
+  usr/bin/hk-gui (+ hk-live-wallpaper symlink)  GUI + supervisor binary
   usr/bin/hk-renderer                           renderer process (M3+)
   usr/share/applications/hk-live-wallpaper.desktop
-  usr/share/icons/hicolor/scalable/apps/hk-live-wallpaper.svg
+  usr/share/icons/hicolor/<size>x<size>/apps/hk-live-wallpaper.png  (transparent H logo)
   usr/share/gnome-shell/extensions/hk-live-wallpaper@hotshells.net/
       extension.js
       metadata.json
@@ -55,7 +59,13 @@ Notes:
   defaults, which is exactly the kind of quiet failure we avoid:
   the app must detect it via the D-Bus/status probe.
 - **Desktop file:** `hk-live-wallpaper.desktop` in this directory is
-  the source of truth (Categories, StartupWMClass, icon name).
+  the source of truth (Categories, StartupWMClass, icon name). Its
+  Next/Pause/Resume/Stop desktop actions call the `hk-gui` playback
+  CLI; `build-deb.sh` rewrites only the binary name in `Exec=` lines
+  so the action arguments survive.
+- **Autostart:** never shipped system-wide. The per-user XDG entry
+  is written by the app on Apply and removed on Stop
+  (`docs/LINUX-PARITY.md`).
 
 ## Dependencies (declared, not assumed)
 
@@ -98,3 +108,5 @@ lintian ../hk-live-wallpaper_*.deb
 - [ ] Upgrade and `apt remove`/`purge` leave no broken state; user
       vault in the home directory is never touched by packaging.
 - [ ] `lintian` clean or every warning explained in the changelog.
+
+Made with ❤️ by HotShells WSP · Website: https://www.hotshells.net

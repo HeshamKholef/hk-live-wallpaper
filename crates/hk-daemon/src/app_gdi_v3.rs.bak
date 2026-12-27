@@ -1,0 +1,1267 @@
+//! HK Live Wallpaper — Windows app (GUI + tray + engine, one process).
+//! Library folder (default E:\HKMedia\LiveWallpaper), Play/Stop/Next,
+//! tray menu, autostart opt-in (HKCU Run), pause on fullscreen.
+//! Instant restore on Stop/Exit; close button hides to tray.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+use hk_core::traits::WallpaperHost;
+use hk_host_windows::video::{DesktopVideo, DrawStatus, MediaRuntime};
+use hk_host_windows::{restore, shell, WindowsHost};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, GetObjectW,
+    MonitorFromWindow, Polygon, Ellipse, Arc, MoveToEx, LineTo, RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, StretchBlt, BITMAP, HBITMAP, HBRUSH, HDC, HFONT, MONITORINFO, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DRAW_TEXT_FORMAT, HALFTONE, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHCreateItemFromParsingName, SHGetPathFromIDListW, Shell_NotifyIconW,
+    ShellExecuteW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, IShellItemImageFactory, NIF_ICON,
+    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_THUMBNAILONLY, SIIGBF_WIDETHUMBNAILS,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const ID_PLAY: usize = 102;
+const ID_STOP: usize = 103;
+const ID_NEXT: usize = 104;
+const ID_REFRESH: usize = 105;
+const ID_BROWSE: usize = 106;
+const ID_FOLDER: usize = 107;
+const ID_AUTOSTART: usize = 108;
+const ID_PAUSEFS: usize = 109;
+const ID_STATUS: usize = 110;
+const ID_EXIT: usize = 111;
+const ID_LOGS: usize = 112;
+const ID_GRID: usize = 113;
+const TRAY_MSG: u32 = WM_APP + 20;
+const MSG_BROWSE: u32 = WM_APP + 21;
+const MENU_OPEN: usize = 201;
+const MENU_PLAY: usize = 202;
+const MENU_STOP: usize = 203;
+const MENU_NEXT: usize = 204;
+const MENU_EXIT: usize = 205;
+const EXTS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi", "wmv"];
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+// HK dark palette (COLORREF is 0x00BBGGRR).
+const BG: COLORREF = COLORREF(0x0016_1412); // #121416 ink
+const PANEL: COLORREF = COLORREF(0x0024_1f1c); // #1c1f24
+const CARD: COLORREF = COLORREF(0x002e_2823); // #23282e
+const INK: COLORREF = COLORREF(0x00f2_f2f2);
+const MUTED: COLORREF = COLORREF(0x00a8_a8a8);
+const ORANGE: COLORREF = COLORREF(0x001f_7ae8); // #e87a1f
+const PURPLE: COLORREF = COLORREF(0x00c8_5a7a); // #7a5ac8
+const TEAL: COLORREF = COLORREF(0x00b8_c9_2e); // #2ec9b8
+const LINE: COLORREF = COLORREF(0x0042_3a33);
+fn app_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("HKLiveWallpaper")
+}
+pub fn log(msg: &str) {
+    let dir = app_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("app.log")) {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        log(&format!("PANIC: {info}"));
+        let dir = app_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("crash.log"), format!("{info}\n"));
+    }));
+}
+fn brush(c: COLORREF) -> HBRUSH { unsafe { CreateSolidBrush(c) } }
+fn font(px: i32, bold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(-px, 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, FONT_CHARSET(1), FONT_OUTPUT_PRECISION(0), FONT_CLIP_PRECISION(0), FONT_QUALITY(5), 0, w!("Segoe UI"))
+    }
+}
+fn set_font(hwnd: HWND, f: HFONT) {
+    unsafe { SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1))); }
+}
+
+#[derive(Clone)]
+struct Config {
+    folder: String,
+    pause_fullscreen: bool,
+    last: String,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            folder: r"E:\HKMedia\LiveWallpaper".into(),
+            pause_fullscreen: true,
+            last: String::new(),
+        }
+    }
+}
+fn config_path() -> PathBuf { app_dir().join("config.txt") }
+fn load_config() -> Config {
+    let mut c = Config::default();
+    if let Ok(text) = std::fs::read_to_string(config_path()) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "folder" => c.folder = v.trim().into(),
+                    "pause_fullscreen" => c.pause_fullscreen = v.trim() == "1",
+                    "last" => c.last = v.trim().into(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    c
+}
+fn save_config(c: &Config) {
+    let p = config_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        p,
+        format!(
+            "folder={}\npause_fullscreen={}\nlast={}\n",
+            c.folder,
+            if c.pause_fullscreen { 1 } else { 0 },
+            c.last
+        ),
+    );
+}
+
+fn scan_library(folder: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out, depth + 1);
+                } else if p
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| EXTS.contains(&x.to_ascii_lowercase().as_str()))
+                    .unwrap_or(false)
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let root = PathBuf::from(folder);
+    let mut files = Vec::new();
+    if root.is_file() {
+        files.push(root);
+    } else {
+        walk(&root, &mut files, 0);
+    }
+    files.sort();
+    files
+}
+
+fn autostart_enabled() -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let ok = RegQueryValueExW(key, w!("HKLiveWallpaper"), None, None, None, None).is_ok();
+        let _ = RegCloseKey(key);
+        ok
+    }
+}
+fn set_autostart(on: bool) -> Result<(), String> {
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok().map_err(|e| e.to_string())?;
+        let res = if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" --app --autostart-play", exe.display());
+            let data: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes =
+                std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+            RegSetValueExW(key, w!("HKLiveWallpaper"), Some(0), REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| e.to_string())
+        } else {
+            let _ = RegDeleteValueW(key, w!("HKLiveWallpaper"));
+            Ok(()) // already-gone is fine
+        };
+        let _ = RegCloseKey(key);
+        res
+    }
+}
+
+fn foreground_is_fullscreen(own: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == own {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut buf).max(0) as usize;
+        let class = String::from_utf16_lossy(&buf[..len]);
+        // Screenshot overlays (Win+Shift+S / Snipping Tool) cover the
+        // whole screen but must NEVER pause/crash the wallpaper.
+        let lower = class.to_ascii_lowercase();
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                | "HKLiveWallpaperFrame" | "HKLiveWallpaperApp" | "ScreenClippingHost"
+                | "SnippingTool" | "SnipperToolbar" | "Microsoft-Windows-SnipperToolbar"
+        ) || lower.contains("snip") || lower.contains("screenclipping") {
+            return false;
+        }
+        let mut tbuf = [0u16; 128];
+        let tlen = GetWindowTextW(fg, &mut tbuf).max(0) as usize;
+        let title = String::from_utf16_lossy(&tbuf[..tlen]).to_ascii_lowercase();
+        if title.contains("snipping") || title.contains("screen clipping") {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return false;
+        }
+        let m = info.rcMonitor;
+        r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2
+    }
+}
+
+struct App {
+    hwnd: HWND,
+    grid: HWND,
+    folder_edit: HWND,
+    status: HWND,
+    autostart_box: HWND,
+    pause_box: HWND,
+    config: Config,
+    files: Vec<PathBuf>,
+    current: Option<usize>,
+    events: Option<shell::Events>,
+    surface: Option<shell::Window>,
+    video: Option<DesktopVideo>,
+    slot: Option<shell::DesktopSlot>,
+    bounds: Option<shell::Bounds>,
+    restore_point: Option<restore::RestorePoint>,
+    runtime: Option<MediaRuntime>,
+    tick: u64,
+    paused_fs: bool,
+    tray_added: bool,
+    selected_idx: usize,
+    scroll: i32,
+    thumbs: Vec<Option<HBITMAP>>,
+    thumbs_tried: Vec<bool>,
+    draw_errors: u32,
+    recoveries: u32,
+    fs_streak: u32,
+    resume_streak: u32,
+    font: HFONT,
+    font_bold: HFONT,
+    font_title: HFONT,
+}
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+impl App {
+    fn set_status(&self, text: &str) {
+        unsafe {
+            let _ = SetWindowTextW(self.status, PCWSTR(wide(text).as_ptr()));
+        }
+    }
+    fn clear_thumbs(&mut self) {
+        for t in self.thumbs.drain(..) {
+            if let Some(b) = t { unsafe { let _ = DeleteObject(b.into()); } }
+        }
+        self.thumbs_tried.clear();
+    }
+    fn refresh_library(&mut self) {
+        self.clear_thumbs();
+        self.files = scan_library(&self.config.folder);
+        self.thumbs = vec![None; self.files.len()];
+        self.thumbs_tried = vec![false; self.files.len()];
+        self.scroll = 0;
+        self.selected_idx = self.files.iter()
+            .position(|f| f.display().to_string() == self.config.last).unwrap_or(0);
+        unsafe { let _ = InvalidateRect(Some(self.grid), None, true); }
+        log(&format!("library: {} files in {}", self.files.len(), self.config.folder));
+        if self.files.is_empty() {
+            self.set_status(&format!("No videos in {} — Browse to a folder with mp4/mov/mkv/webm.", self.config.folder));
+        } else if self.video.is_none() {
+            self.set_status(&format!("{} wallpapers ready — double-click a card or Play.  Made with \u{2764}\u{fe0f} by HotShells WSP", self.files.len()));
+        }
+    }
+    fn load_some_thumbs(&mut self) {
+        // Lazy shell thumbnails, a few per tick so GUI never stalls.
+        let mut loaded = 0;
+        for i in 0..self.files.len() {
+            if loaded >= 3 { break; }
+            if self.thumbs_tried.get(i).copied().unwrap_or(true) { continue; }
+            self.thumbs_tried[i] = true;
+            let path = wide(&self.files[i].display().to_string());
+            let bmp = unsafe {
+                SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+                    PCWSTR(path.as_ptr()), None)
+                .ok()
+                .and_then(|f| f.GetImage(SIZE { cx: 320, cy: 180 },
+                    SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_WIDETHUMBNAILS).ok())
+            };
+            if bmp.is_some() {
+                self.thumbs[i] = bmp;
+                loaded += 1;
+                unsafe { let _ = InvalidateRect(Some(self.grid), None, false); }
+            }
+        }
+    }
+    fn sync_toggles(&self) {
+        unsafe {
+            let a = if autostart_enabled() { "\u{2611} Start with Windows" } else { "\u{2610} Start with Windows" };
+            let _ = SetWindowTextW(self.autostart_box, PCWSTR(wide(a).as_ptr()));
+            let b = if self.config.pause_fullscreen { "\u{2611} Pause on fullscreen" } else { "\u{2610} Pause on fullscreen" };
+            let _ = SetWindowTextW(self.pause_box, PCWSTR(wide(b).as_ptr()));
+            let _ = InvalidateRect(Some(self.autostart_box), None, true);
+            let _ = InvalidateRect(Some(self.pause_box), None, true);
+        }
+    }
+    fn selected(&self) -> Option<usize> {
+        if self.files.is_empty() { None }
+        else { Some(self.selected_idx.min(self.files.len() - 1)) }
+    }
+    fn stop(&mut self, restore_static: bool) {
+        self.video = None;
+        self.surface = None;
+        self.slot = None;
+        self.paused_fs = false;
+        if restore_static {
+            if let Some(mut point) = self.restore_point.take() {
+                let _ = point.restore();
+            }
+        }
+    }
+    fn play_index(&mut self, start: usize) {
+        if self.files.is_empty() {
+            self.set_status("Library is empty — Refresh after picking a folder.");
+            return;
+        }
+        // Tear down current video but keep restore point.
+        self.video = None;
+        self.surface = None;
+        if self.restore_point.is_none() {
+            self.restore_point = Some(restore::RestorePoint::capture());
+        }
+        if self.runtime.is_none() {
+            match MediaRuntime::start() {
+                Ok(r) => self.runtime = Some(r),
+                Err(e) => {
+                    self.set_status(&format!("Media Foundation failed: {e}"));
+                    return;
+                }
+            }
+        }
+        if self.events.is_none() {
+            match shell::Events::new() {
+                Ok(e) => self.events = Some(e),
+                Err(e) => {
+                    self.set_status(&format!("Events window failed: {e}"));
+                    return;
+                }
+            }
+        }
+        let slot = match shell::ensure_desktop_slot() {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_status(&format!("Desktop slot failed: {e}"));
+                return;
+            }
+        };
+        let displays = match WindowsHost::new().displays() {
+            Ok(d) if !d.is_empty() => d,
+            _ => {
+                self.set_status("No displays reported by Windows.");
+                return;
+            }
+        };
+        let d = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
+        let bounds = shell::Bounds { x: d.x, y: d.y, width: d.width, height: d.height };
+        let events_hwnd = self.events.as_ref().unwrap().window.0;
+        let mut last_err = String::new();
+        for attempt in 0..self.files.len().min(8) {
+            let idx = (start + attempt) % self.files.len();
+            let file = self.files[idx].clone();
+            let surface = match shell::wallpaper_window(events_hwnd, bounds) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = e.to_string();
+                    break;
+                }
+            };
+            if let Err(e) = shell::attach(&surface, slot, bounds) {
+                last_err = e.to_string();
+                break;
+            }
+            shell::show_surface(&surface);
+            shell::ensure_zorder(&surface, slot, bounds);
+            shell::pump();
+            match DesktopVideo::new(surface.0, bounds.width, bounds.height, &file) {
+                Ok(video) => {
+                    self.surface = Some(surface);
+                    self.video = Some(video);
+                    self.slot = Some(slot);
+                    self.bounds = Some(bounds);
+                    self.current = Some(idx);
+                    self.config.last = file.display().to_string();
+                    save_config(&self.config);
+                    self.selected_idx = idx;
+                    self.draw_errors = 0;
+                    unsafe { let _ = InvalidateRect(Some(self.grid), None, false); }
+                    log(&format!("playing {}", file.display()));
+                    self.set_status(&format!(
+                        "▶ Playing {} behind icons (cover-fit, muted). Close hides to tray.",
+                        file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    ));
+                    return;
+                }
+                Err(e) => {
+                    last_err = format!("{}: {e}", file.display());
+                    drop(surface);
+                }
+            }
+        }
+        self.stop(true);
+        self.set_status(&format!("Could not play: {last_err}"));
+    }
+    fn play_selected(&mut self) {
+        if let Some(idx) = self.selected() {
+            self.play_index(idx);
+        }
+    }
+    fn next(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let idx = self.current.map(|c| (c + 1) % self.files.len()).unwrap_or(0);
+        self.play_index(idx);
+    }
+    fn on_timer(&mut self) {
+        self.tick += 1;
+        if self.tick % 4 == 0 { self.load_some_thumbs(); }
+        if self.video.is_none() { return; }
+        // Fullscreen pause, debounced ~1s each way; screenshot
+        // overlays are excluded in foreground_is_fullscreen, so
+        // Win+Shift+S never pauses, churns z-order, or crashes us.
+        if self.config.pause_fullscreen && self.tick % 20 == 0 {
+            let fs = foreground_is_fullscreen(self.hwnd);
+            if fs && !self.paused_fs {
+                self.fs_streak += 1; self.resume_streak = 0;
+                if self.fs_streak >= 3 {
+                    self.paused_fs = true;
+                    log("paused: fullscreen app");
+                    self.set_status("\u{23f8} Paused — fullscreen app in front. Resumes after.");
+                }
+            } else if !fs && self.paused_fs {
+                self.resume_streak += 1; self.fs_streak = 0;
+                if self.resume_streak >= 2 {
+                    self.paused_fs = false;
+                    log("resumed after fullscreen");
+                    if let Some(idx) = self.current {
+                        let name = self.files[idx].file_name()
+                            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.set_status(&format!("\u{25b6} Playing {name} behind icons."));
+                    }
+                }
+            } else { self.fs_streak = 0; self.resume_streak = 0; }
+        }
+        if self.paused_fs { return; }
+        if self.tick % 300 == 0 {
+            if let (Some(surface), Some(slot), Some(bounds)) = (&self.surface, self.slot, self.bounds) {
+                if shell::ensure_zorder(surface, slot, bounds) { log("z-order corrected"); }
+            }
+        }
+        if let Some(video) = &mut self.video {
+            match video.draw_status() {
+                Ok(DrawStatus::Presented | DrawStatus::NoNewFrame) => {
+                    self.draw_errors = 0;
+                    self.recoveries = 0;
+                }
+                Ok(status) => {
+                    // Occluded (screenshot overlay/lock), still-drawing,
+                    // mode-change, transient skip: never fatal, never
+                    // pause/restore. Log sparingly.
+                    self.draw_errors += 1;
+                    if self.draw_errors == 1 {
+                        log(&format!("draw status {status:?} (absorbed, wallpaper stays)"));
+                    }
+                }
+                Err(fault) if fault.is_recoverable() => {
+                    log(&format!("recoverable video fault: {fault}"));
+                    if self.recoveries < 5 {
+                        self.recoveries += 1;
+                        self.draw_errors = 0;
+                        log(&format!("recreating playback (try {})", self.recoveries));
+                        if let Some(idx) = self.current { self.play_index(idx); }
+                    } else {
+                        let msg = format!("Playback fault: {fault} — stopped, desktop restored. See Logs.");
+                        log(&msg);
+                        self.stop(true);
+                        self.set_status(&msg);
+                    }
+                }
+                Err(fault) => {
+                    let msg = format!("Playback fault: {fault} — stopped, desktop restored. See Logs.");
+                    log(&msg);
+                    self.stop(true);
+                    self.set_status(&msg);
+                }
+            }
+        }
+    }
+    fn add_tray(&mut self) {
+        unsafe {
+            let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: TRAY_MSG,
+                hIcon: icon,
+                ..Default::default()
+            };
+            let tip = wide("HK Live Wallpaper");
+            nid.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
+            self.tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        }
+    }
+    fn remove_tray(&mut self) {
+        if self.tray_added {
+            unsafe {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: 1,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.tray_added = false;
+        }
+    }
+    fn tray_menu(&mut self) {
+        unsafe {
+            let menu = CreatePopupMenu().unwrap_or_default();
+            let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open HK Live Wallpaper"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_PLAY, w!("Play"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_NEXT, w!("Next wallpaper"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_STOP, w!("Stop (restore desktop)"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            match cmd.0 as usize {
+                MENU_OPEN => {
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+                MENU_PLAY => self.play_selected(),
+                MENU_NEXT => self.next(),
+                MENU_STOP => {
+                    self.stop(true);
+                    self.set_status("Stopped — static wallpaper restored.");
+                }
+                MENU_EXIT => {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn browse_folder(&mut self) {
+        // Deferred via MSG_BROWSE so no RefCell borrow is held while
+        // the modal picker pumps messages. See browse_folder_dialog().
+        log("browse: deferred to dialog handler");
+        unsafe { let _ = PostMessageW(Some(self.hwnd), MSG_BROWSE, WPARAM(0), LPARAM(0)); }
+    }
+    fn sync_folder_from_edit(&mut self) {
+        unsafe {
+            let mut buf = [0u16; 260];
+            let len = GetWindowTextW(self.folder_edit, &mut buf).max(0) as usize;
+            let text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+            if !text.is_empty() {
+                self.config.folder = text;
+                save_config(&self.config);
+            }
+        }
+    }
+}
+
+
+fn browse_folder_dialog(hwnd: HWND) {
+    // Runs with NO App borrow held. OleInitialize (STA) is required
+    // by SHBrowseForFolderW/BIF_NEWDIALOGSTYLE; v2 never initialized
+    // COM on the UI thread (or had MTA from Media Foundation).
+    log("browse: opening folder picker");
+    unsafe {
+        let ole = OleInitialize(None);
+        let ole_ok = ole.is_ok();
+        log(&format!("browse: OleInitialize ok={ole_ok} hr={ole:?}"));
+        let title = wide("Choose live wallpaper folder");
+        let mut bi = BROWSEINFOW {
+            hwndOwner: hwnd,
+            lpszTitle: PCWSTR(title.as_ptr()),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&mut bi);
+        if pidl.is_null() {
+            log("browse: cancelled");
+        } else {
+            let mut buf = [0u16; 260];
+            if SHGetPathFromIDListW(pidl, &mut buf).as_bool() {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let folder = String::from_utf16_lossy(&buf[..len]);
+                log(&format!("browse: picked {folder}"));
+                with_app(|app| {
+                    app.config.folder = folder;
+                    let _ = SetWindowTextW(app.folder_edit,
+                        PCWSTR(wide(&app.config.folder).as_ptr()));
+                    save_config(&app.config);
+                    app.refresh_library();
+                });
+            } else {
+                log("browse: SHGetPathFromIDListW failed");
+                with_app(|app| app.set_status("Could not read that folder — try another."));
+            }
+            CoTaskMemFree(Some(pidl as *const _));
+        }
+        if ole_ok { OleUninitialize(); }
+    }
+}
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    // try_borrow: modal dialogs (Browse) pump timer/paint messages
+    // while a handler may hold the borrow — re-entrant borrow_mut
+    // panicked and crashed v2 on Browse. Skipping a tick/paint is safe.
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+unsafe extern "system" fn wnd_proc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        MSG_BROWSE => { browse_folder_dialog(hwnd); LRESULT(0) }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as usize;
+            let _code = ((wparam.0 >> 16) & 0xffff) as u32;
+            with_app(|app| match id {
+                ID_PLAY => app.play_selected(),
+                ID_STOP => {
+                    app.stop(true);
+                    app.set_status("Stopped — static wallpaper restored.");
+                }
+                ID_NEXT => app.next(),
+                ID_REFRESH => {
+                    app.sync_folder_from_edit();
+                    app.refresh_library();
+                }
+                ID_BROWSE => app.browse_folder(),
+                ID_AUTOSTART => {
+                    let on = !autostart_enabled();
+                    match set_autostart(on) {
+                        Ok(()) => app.set_status(if on {
+                            "Autostart ON — plays last wallpaper at sign-in."
+                        } else {
+                            "Autostart OFF."
+                        }),
+                        Err(e) => app.set_status(&format!("Autostart failed: {e}")),
+                    }
+                    app.sync_toggles();
+                }
+                ID_PAUSEFS => {
+                    let on = !app.config.pause_fullscreen;
+                    app.config.pause_fullscreen = on;
+                    save_config(&app.config);
+                    if !on {
+                        app.paused_fs = false;
+                    }
+                    app.set_status(if on {
+                        "Pause on fullscreen ON (screenshot tool never pauses)."
+                    } else {
+                        "Pause on fullscreen OFF."
+                    });
+                    app.sync_toggles();
+                }
+                ID_LOGS => unsafe {
+                    let dir = wide(&app_dir().display().to_string());
+                    let _ = ShellExecuteW(Some(hwnd), w!("open"), PCWSTR(dir.as_ptr()),
+                        PCWSTR::null(), PCWSTR::null(), SW_SHOW);
+                },
+                ID_EXIT => unsafe {
+                    let _ = DestroyWindow(hwnd);
+                },
+                _ => {}
+            });
+            LRESULT(0)
+        }
+        WM_PAINT => { paint_main(hwnd); LRESULT(0) }
+        WM_DRAWITEM => { draw_button(lparam); LRESULT(1) }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => unsafe {
+            let hdc = HDC(wparam.0 as *mut _);
+            SetTextColor(hdc, INK);
+            SetBkMode(hdc, TRANSPARENT);
+            LRESULT(brush(PANEL).0 as isize)
+        },
+        WM_SIZE => { layout(hwnd); LRESULT(0) }
+        WM_GETMINMAXINFO => unsafe {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = 880;
+            mmi.ptMinTrackSize.y = 600;
+            LRESULT(0)
+        },
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            with_app(|app| app.on_timer());
+            LRESULT(0)
+        }
+        TRAY_MSG => {
+            let event = (lparam.0 & 0xffff) as u32;
+            if event == WM_RBUTTONUP {
+                with_app(|app| app.tray_menu());
+            } else if event == WM_LBUTTONDBLCLK {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Hide to tray; wallpaper keeps playing. Exit via tray/button.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            with_app(|app| {
+                app.set_status("Hidden to tray — right-click tray icon to Open/Stop/Exit.")
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            with_app(|app| {
+                app.stop(true);
+                app.remove_tray();
+                app.clear_thumbs();
+                log("exit: desktop restored");
+            });
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // A panic must never take the wallpaper/desktop down with it.
+    match std::panic::catch_unwind(|| wnd_proc_inner(hwnd, msg, wparam, lparam)) {
+        Ok(r) => r,
+        Err(_) => { log(&format!("recovered from panic in wnd_proc msg={msg}")); LRESULT(0) }
+    }
+}
+fn text_out(hdc: HDC, text: &str, rect: &mut RECT, fmt: DRAW_TEXT_FORMAT) {
+    let mut buf = wide(text);
+    unsafe { DrawTextW(hdc, &mut buf, rect, fmt); }
+}
+fn paint_main(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        FillRect(hdc, &rc, brush(BG));
+        // Header band + orange rule.
+        let head = RECT { left: 0, top: 0, right: rc.right, bottom: 62 };
+        FillRect(hdc, &head, brush(PANEL));
+        // Sunset gradient rule: orange -> purple -> teal (Art Director signature).
+        for x in 0..rc.right {
+            let t = x as f32 / rc.right.max(1) as f32;
+            let (r, g, b) = if t < 0.5 {
+                let u = t * 2.0; (232.0 + (122.0-232.0)*u, 122.0 + (90.0-122.0)*u, 31.0 + (200.0-31.0)*u)
+            } else {
+                let u = (t - 0.5) * 2.0; (122.0 + (46.0-122.0)*u, 90.0 + (201.0-90.0)*u, 200.0 + (184.0-200.0)*u)
+            };
+            let c = COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16));
+            FillRect(hdc, &RECT { left: x, top: 62, right: x + 1, bottom: 66 }, brush(c));
+        }
+        // Logo mark: layered rounded square + play triangle.
+        unsafe {
+            let lp = CreatePen(PS_SOLID, 1, ORANGE);
+            let lop = SelectObject(hdc, lp.into());
+            let lob = SelectObject(hdc, brush(ORANGE).into());
+            let _ = RoundRect(hdc, 18, 12, 58, 52, 20, 20);
+            SelectObject(hdc, lop); SelectObject(hdc, lob);
+            let _ = DeleteObject(lp.into());
+        }
+        draw_icon(hdc, ID_PLAY, 36, 32, COLORREF(0x0014_1414));
+        SetBkMode(hdc, TRANSPARENT);
+        with_app(|app| {
+            SelectObject(hdc, app.font_title.into());
+            SetTextColor(hdc, INK);
+            let mut r = RECT { left: 72, top: 8, right: 680, bottom: 42 };
+            text_out(hdc, "HK Live Wallpaper", &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            SelectObject(hdc, app.font.into());
+            SetTextColor(hdc, MUTED);
+            let mut r2 = RECT { left: 72, top: 38, right: 820, bottom: 60 };
+            text_out(hdc, "HotShells  ·  cover-fit, muted, behind your icons  ·  v3", &mut r2, DT_LEFT | DT_SINGLELINE);
+            let mut r3 = RECT { left: rc.right - 220, top: 16, right: rc.right - 20, bottom: 48 };
+            SetTextColor(hdc, ORANGE);
+            SelectObject(hdc, app.font_bold.into());
+            let label = if app.video.is_some() { "● LIVE" } else { "○ STOPPED" };
+            text_out(hdc, label, &mut r3, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        });
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+// Kubai-inspired layered glyphs, drawn as GDI vectors (no emoji):
+// soft disc + crisp symbol, one family across all buttons.
+fn draw_icon(hdc: HDC, id: usize, cx: i32, cy: i32, color: COLORREF) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 2, color);
+        let op = SelectObject(hdc, pen.into());
+        let ob = SelectObject(hdc, brush(color).into());
+        let pt = |x: i32, y: i32| windows::Win32::Foundation::POINT { x, y };
+        match id {
+            ID_PLAY => { let _ = Polygon(hdc, &[pt(cx-5,cy-8),pt(cx-5,cy+8),pt(cx+9,cy)]); }
+            ID_NEXT => { let _ = Polygon(hdc, &[pt(cx-9,cy-8),pt(cx-9,cy+8),pt(cx+3,cy)]);
+                         FillRect(hdc, &RECT{left:cx+5,top:cy-8,right:cx+9,bottom:cy+8}, brush(color)); }
+            ID_STOP => { FillRect(hdc, &RECT{left:cx-7,top:cy-7,right:cx+7,bottom:cy+7}, brush(color)); }
+            ID_BROWSE => { // folder
+                let _ = Polygon(hdc, &[pt(cx-10,cy-6),pt(cx-3,cy-6),pt(cx,cy-2),pt(cx+10,cy-2),pt(cx+10,cy+8),pt(cx-10,cy+8)]);
+            }
+            ID_REFRESH => { let _ = Arc(hdc, cx-8, cy-8, cx+8, cy+8, cx+8, cy-2, cx+2, cy-8);
+                let _ = Polygon(hdc, &[pt(cx+3,cy-11),pt(cx+11,cy-9),pt(cx+6,cy-3)]); }
+            ID_LOGS => { for i in 0..3 { FillRect(hdc, &RECT{left:cx-8,top:cy-7+i*6,right:cx+8-(i*3),bottom:cy-4+i*6}, brush(color)); } }
+            ID_EXIT => { let _ = Arc(hdc, cx-8, cy-6, cx+8, cy+10, cx+5, cy-6, cx-5, cy-6);
+                FillRect(hdc, &RECT{left:cx-1,top:cy-10,right:cx+2,bottom:cy}, brush(color)); }
+            _ => { let _ = Ellipse(hdc, cx-5, cy-5, cx+5, cy+5); }
+        }
+        SelectObject(hdc, op); SelectObject(hdc, ob);
+        let _ = DeleteObject(pen.into());
+    }
+}
+fn has_icon(id: usize) -> bool { matches!(id, ID_PLAY|ID_NEXT|ID_STOP|ID_BROWSE|ID_REFRESH|ID_LOGS|ID_EXIT) }
+fn draw_button(lparam: LPARAM) {
+    unsafe {
+        let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+        let primary = dis.CtlID as usize == ID_PLAY;
+        let fill = if primary { ORANGE } else if pressed { CARD } else { PANEL };
+        let pen = CreatePen(PS_SOLID, 1, if primary { ORANGE } else { COLORREF(0x003a_3a3a) });
+        let old_pen = SelectObject(hdc, pen.into());
+        let old_brush = SelectObject(hdc, brush(fill).into());
+        // Rectangular, curved edges (12px) — HK button rule, no pills.
+        // Kubai layered border: outer accent line, inner panel.
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 24, 24);
+        if !primary {
+            let lp = CreatePen(PS_SOLID, 1, LINE);
+            let lop = SelectObject(hdc, lp.into());
+            let lob = SelectObject(hdc, brush(fill).into());
+            let _ = RoundRect(hdc, rc.left+3, rc.top+3, rc.right-3, rc.bottom-3, 18, 18);
+            SelectObject(hdc, lop); SelectObject(hdc, lob);
+            let _ = DeleteObject(lp.into());
+        }
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+        let _ = DeleteObject(pen.into());
+        let mut buf = [0u16; 96];
+        let len = GetWindowTextW(dis.hwndItem, &mut buf).max(0) as usize;
+        let text = String::from_utf16_lossy(&buf[..len]);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, if primary { COLORREF(0x0014_1414) } else { INK });
+        with_app(|app| { SelectObject(hdc, app.font_bold.into()); });
+        let id = dis.CtlID as usize;
+        let mut r = rc;
+        if has_icon(id) {
+            let col = if primary { COLORREF(0x0014_1414) } else { ORANGE };
+            draw_icon(hdc, id, rc.left + 24, (rc.top + rc.bottom) / 2, col);
+            r.left += 34;
+        }
+        text_out(hdc, &text, &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+}
+// ---- thumbnail card grid ----
+const CARD_W: i32 = 252;
+const CARD_H: i32 = 198;
+const GAP: i32 = 14;
+fn grid_cols(width: i32) -> i32 { ((width - 32 + GAP) / (CARD_W + GAP)).max(1) }
+fn paint_grid(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        FillRect(hdc, &rc, brush(BG));
+        SetBkMode(hdc, TRANSPARENT);
+        with_app(|app| {
+            if app.files.is_empty() {
+                SelectObject(hdc, app.font.into());
+                SetTextColor(hdc, MUTED);
+                let mut r = RECT { left: 20, top: 30, right: rc.right - 20, bottom: 80 };
+                text_out(hdc, "No wallpapers here yet — Browse to your live wallpaper folder.", &mut r, DT_LEFT);
+                return;
+            }
+            let cols = grid_cols(rc.right);
+            for (i, file) in app.files.iter().enumerate() {
+                let cx = 16 + (i as i32 % cols) * (CARD_W + GAP);
+                let cy = 8 + (i as i32 / cols) * (CARD_H + GAP) - app.scroll;
+                if cy + CARD_H < 0 || cy > rc.bottom { continue; }
+                let card = RECT { left: cx, top: cy, right: cx + CARD_W, bottom: cy + CARD_H };
+                let selected = i == app.selected_idx;
+                let playing = app.current == Some(i) && app.video.is_some();
+                let pen = CreatePen(PS_SOLID, if selected { 3 } else { 1 },
+                    if selected { ORANGE } else { COLORREF(0x0033_3333) });
+                let old_pen = SelectObject(hdc, pen.into());
+                let old_brush = SelectObject(hdc, brush(CARD).into());
+                let _ = RoundRect(hdc, card.left, card.top, card.right, card.bottom, 24, 24);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                let _ = DeleteObject(pen.into());
+                if selected { // inner accent layer
+                    let ip = CreatePen(PS_SOLID, 1, PURPLE);
+                    let iop = SelectObject(hdc, ip.into());
+                    let iob = SelectObject(hdc, brush(CARD).into());
+                    let _ = RoundRect(hdc, card.left+4, card.top+4, card.right-4, card.bottom-4, 18, 18);
+                    SelectObject(hdc, iop); SelectObject(hdc, iob);
+                    let _ = DeleteObject(ip.into());
+                }
+                // Thumbnail (rounded clip, cover-ish stretch).
+                let thumb = RECT { left: cx + 8, top: cy + 8, right: cx + CARD_W - 8, bottom: cy + 140 };
+                let rgn = CreateRoundRectRgn(thumb.left, thumb.top, thumb.right, thumb.bottom, 18, 18);
+                SelectClipRgn(hdc, Some(rgn));
+                match app.thumbs.get(i).copied().flatten() {
+                    Some(bmp) => {
+                        let mem = CreateCompatibleDC(Some(hdc));
+                        let old = SelectObject(mem, bmp.into());
+                        let mut bm = BITMAP::default();
+                        GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32,
+                            Some(&mut bm as *mut _ as *mut _));
+                        SetStretchBltMode(hdc, HALFTONE);
+                        let _ = StretchBlt(hdc, thumb.left, thumb.top,
+                            thumb.right - thumb.left, thumb.bottom - thumb.top,
+                            Some(mem), 0, 0, bm.bmWidth.max(1), bm.bmHeight.max(1), SRCCOPY);
+                        SelectObject(mem, old);
+                        let _ = DeleteDC(mem);
+                    }
+                    None => {
+                        FillRect(hdc, &thumb, brush(PURPLE));
+                        SelectObject(hdc, app.font_title.into());
+                        SetTextColor(hdc, INK);
+                        let mut r = thumb;
+                        text_out(hdc, "▶", &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                    }
+                }
+                SelectClipRgn(hdc, None);
+                let _ = DeleteObject(rgn.into());
+                if playing {
+                    let badge = RECT { left: cx + 14, top: cy + 14, right: cx + 86, bottom: cy + 38 };
+                    let bp = CreatePen(PS_SOLID, 1, ORANGE);
+                    let op = SelectObject(hdc, bp.into());
+                    let ob = SelectObject(hdc, brush(ORANGE).into());
+                    let _ = RoundRect(hdc, badge.left, badge.top, badge.right, badge.bottom, 16, 16);
+                    SelectObject(hdc, op); SelectObject(hdc, ob);
+                    let _ = DeleteObject(bp.into());
+                    SelectObject(hdc, app.font_bold.into());
+                    SetTextColor(hdc, COLORREF(0x0014_1414));
+                    let mut r = badge;
+                    text_out(hdc, "● LIVE", &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                }
+                SelectObject(hdc, app.font.into());
+                SetTextColor(hdc, if selected { INK } else { MUTED });
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut r = RECT { left: cx + 12, top: cy + 148, right: cx + CARD_W - 12, bottom: cy + CARD_H - 8 };
+                text_out(hdc, &name, &mut r, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            }
+        });
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+fn grid_hit(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
+    let mut rc = RECT::default();
+    unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+    let cols = grid_cols(rc.right);
+    with_app(|app| {
+        let yy = y + app.scroll - 8;
+        if x < 16 || yy < 0 { return None; }
+        let col = (x - 16) / (CARD_W + GAP);
+        let row = yy / (CARD_H + GAP);
+        if col >= cols { return None; }
+        if (x - 16) % (CARD_W + GAP) > CARD_W || yy % (CARD_H + GAP) > CARD_H { return None; }
+        let idx = (row * cols + col) as usize;
+        (idx < app.files.len()).then_some(idx)
+    }).flatten()
+}
+unsafe extern "system" fn grid_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let run = || -> LRESULT {
+        match msg {
+            WM_PAINT => { paint_grid(hwnd); LRESULT(0) }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                if let Some(idx) = grid_hit(hwnd, x, y) {
+                    with_app(|app| {
+                        app.selected_idx = idx;
+                        if msg == WM_LBUTTONDBLCLK { app.play_index(idx); }
+                    });
+                    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
+                with_app(|app| {
+                    let mut rc = RECT::default();
+                    unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+                    let cols = grid_cols(rc.right).max(1);
+                    let rows = (app.files.len() as i32 + cols - 1) / cols;
+                    let max_scroll = (rows * (CARD_H + GAP) + 16 - rc.bottom).max(0);
+                    app.scroll = (app.scroll - delta / 2).clamp(0, max_scroll);
+                });
+                unsafe { let _ = InvalidateRect(Some(hwnd), None, true); }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    };
+    match std::panic::catch_unwind(run) {
+        Ok(r) => r,
+        Err(_) => { log("recovered from panic in grid_proc"); LRESULT(0) }
+    }
+}
+fn layout(hwnd: HWND) {
+    // Reposition children for current client size.
+    let mut rc = RECT::default();
+    unsafe { let _ = GetClientRect(hwnd, &mut rc); }
+    if rc.right < 400 || rc.bottom < 400 { return; }
+    with_app(|app| unsafe {
+        let w = rc.right; let h = rc.bottom;
+        let mv = |c: HWND, x: i32, y: i32, cw: i32, ch: i32| {
+            let _ = MoveWindow(c, x, y, cw, ch, true);
+        };
+        mv(app.folder_edit, 20, 76, w - 260, 34);
+        mv(GetDlgItem(Some(hwnd), ID_BROWSE as i32).unwrap_or_default(), w - 228, 76, 100, 34);
+        mv(GetDlgItem(Some(hwnd), ID_REFRESH as i32).unwrap_or_default(), w - 118, 76, 98, 34);
+        mv(app.grid, 0, 122, w, h - 122 - 118);
+        mv(GetDlgItem(Some(hwnd), ID_PLAY as i32).unwrap_or_default(), 20, h - 104, 120, 40);
+        mv(GetDlgItem(Some(hwnd), ID_NEXT as i32).unwrap_or_default(), 152, h - 104, 120, 40);
+        mv(GetDlgItem(Some(hwnd), ID_STOP as i32).unwrap_or_default(), 284, h - 104, 120, 40);
+        mv(app.autostart_box, 420, h - 104, 210, 40);
+        mv(app.pause_box, 642, h - 104, 230, 40);
+        mv(GetDlgItem(Some(hwnd), ID_LOGS as i32).unwrap_or_default(), w - 262, h - 104, 110, 40);
+        mv(GetDlgItem(Some(hwnd), ID_EXIT as i32).unwrap_or_default(), w - 140, h - 104, 120, 40);
+        mv(app.status, 20, h - 52, w - 40, 36);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    });
+}
+
+fn control(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: WINDOW_STYLE,
+    x: i32,
+    y: i32,
+    wdt: i32,
+    hgt: i32,
+    id: usize,
+) -> HWND {
+    unsafe {
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(wide(text).as_ptr()),
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            wdt,
+            hgt,
+            Some(parent),
+            Some(HMENU(id as *mut _)),
+            Some(module.into()),
+            None,
+        )
+        .unwrap_or_default()
+    }
+}
+
+pub fn alloc_console() {
+    unsafe {
+        let _ = windows::Win32::System::Console::AllocConsole();
+    }
+}
+
+pub fn run(autoplay: bool) -> Result<(), String> {
+    install_panic_hook();
+    log(&format!("HK Live Wallpaper v3 starting (autoplay={autoplay})"));
+    let config = load_config();
+    if restore::has_persisted_original() {
+        // Previous run crashed mid-play: put the true original back
+        // before anything else, then clear the recovery state.
+        let mut point = restore::RestorePoint::capture();
+        match point.restore() {
+            Ok(()) => log("crash recovery: original static wallpaper restored"),
+            Err(e) => log(&format!("crash recovery restore failed: {e}")),
+        }
+    }
+    unsafe {
+        let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let bg_brush: HBRUSH = brush(BG);
+        let class = w!("HKLiveWallpaperApp");
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
+            hInstance: module.into(),
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class,
+            hbrBackground: bg_brush,
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
+            hInstance: module.into(),
+            lpfnWndProc: Some(grid_proc),
+            lpszClassName: w!("HKLiveWallpaperGrid"),
+            hbrBackground: bg_brush,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), class, w!("HK Live Wallpaper — HotShells"),
+            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1060, 740,
+            None, None, Some(module.into()), None,
+        ).map_err(|e| e.to_string())?;
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _, 4);
+        let f = font(15, false);
+        let fb = font(15, true);
+        let ft = font(26, true);
+        let owner = WINDOW_STYLE(BS_OWNERDRAW as u32);
+        let folder_edit = control(hwnd, w!("EDIT"), &config.folder,
+            WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 20, 76, 760, 34, ID_FOLDER);
+        let browse = control(hwnd, w!("BUTTON"), "Browse…", owner, 792, 76, 100, 34, ID_BROWSE);
+        let refresh = control(hwnd, w!("BUTTON"), "Refresh", owner, 902, 76, 98, 34, ID_REFRESH);
+        let grid = control(hwnd, w!("HKLiveWallpaperGrid"), "", WINDOW_STYLE(0),
+            0, 122, 1060, 500, ID_GRID);
+        let play = control(hwnd, w!("BUTTON"), "Play", owner, 20, 632, 120, 40, ID_PLAY);
+        let next = control(hwnd, w!("BUTTON"), "Next", owner, 152, 632, 120, 40, ID_NEXT);
+        let stop = control(hwnd, w!("BUTTON"), "Stop", owner, 284, 632, 120, 40, ID_STOP);
+        let autostart_box = control(hwnd, w!("BUTTON"), "☐ Start with Windows", owner, 420, 632, 210, 40, ID_AUTOSTART);
+        let pause_box = control(hwnd, w!("BUTTON"), "☑ Pause on fullscreen", owner, 642, 632, 230, 40, ID_PAUSEFS);
+        let logs = control(hwnd, w!("BUTTON"), "Logs", owner, 792, 632, 90, 40, ID_LOGS);
+        let exit = control(hwnd, w!("BUTTON"), "Exit", owner, 892, 632, 110, 40, ID_EXIT);
+        let status = control(hwnd, w!("STATIC"), "", WINDOW_STYLE(0), 20, 684, 1000, 36, ID_STATUS);
+        for c in [folder_edit, browse, refresh, play, next, stop, autostart_box, pause_box, logs, exit, status] {
+            set_font(c, f);
+        }
+        APP.with(|a| {
+            *a.borrow_mut() = Some(App {
+                hwnd, grid, folder_edit, status, autostart_box, pause_box, config,
+                files: Vec::new(), current: None, events: None, surface: None,
+                video: None, slot: None, bounds: None, restore_point: None,
+                runtime: None, tick: 0, paused_fs: false, tray_added: false,
+                selected_idx: 0, scroll: 0, thumbs: Vec::new(), thumbs_tried: Vec::new(),
+                draw_errors: 0, recoveries: 0, fs_streak: 0, resume_streak: 0,
+                font: f, font_bold: fb, font_title: ft,
+            })
+        });
+        with_app(|app| {
+            app.add_tray();
+            app.refresh_library();
+            app.sync_toggles();
+        });
+        layout(hwnd);
+        let _ = ShowWindow(hwnd, if autoplay { SW_HIDE } else { SW_SHOW });
+        let _ = SetTimer(Some(hwnd), 1, 16, None);
+        if autoplay {
+            with_app(|app| {
+                let idx = app.files.iter()
+                    .position(|f| f.display().to_string() == app.config.last).unwrap_or(0);
+                if !app.files.is_empty() { app.play_index(idx); }
+            });
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = DeleteObject(bg_brush.into());
+    }
+    APP.with(|a| *a.borrow_mut() = None);
+    Ok(())
+}

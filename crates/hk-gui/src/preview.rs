@@ -101,6 +101,28 @@ impl HkApp {
                 if ui.add(stop).clicked() {
                     self.stop();
                 }
+                ui.add_space(6.0);
+                // Playback controls for the applied playlist /
+                // shared library folder (daemon-owned).
+                ui.horizontal(|ui| {
+                    let next = egui::Button::new("Next")
+                        .corner_radius(8)
+                        .min_size(egui::vec2(ui.available_width() / 2.0 - 3.0, 32.0));
+                    if ui.add(next).clicked() {
+                        self.next_wallpaper();
+                    }
+                    let pause_label = if self.playback_paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    };
+                    let pause = egui::Button::new(pause_label)
+                        .corner_radius(8)
+                        .min_size(egui::vec2(ui.available_width(), 32.0));
+                    if ui.add(pause).clicked() {
+                        self.toggle_pause();
+                    }
+                });
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(self.playback_label.clone())

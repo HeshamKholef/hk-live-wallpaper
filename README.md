@@ -4,7 +4,7 @@
 > Images, GIFs and video as your desktop background — behind your icons,
 > in front of the static wallpaper, and nowhere near your panels.
 
-![Status](https://img.shields.io/badge/status-v1.0.0%20Linux%20working%20perfect-green)
+![Status](https://img.shields.io/badge/status-v2.0.0%20Windows%20%2B%20Linux-green)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Rust](https://img.shields.io/badge/built%20with-Rust-dea584)
 
@@ -12,30 +12,28 @@ Brand colours: charcoal `#17181c`, orange `#F26522`.
 
 ![HK Live Wallpaper GUI](docs/assets/hk-gui.svg)
 
-## Platform status (2026-12-20)
+## Platform status (2026-12-27)
 
 - **Linux / GNOME Wayland: working perfect** — verified live on real
   hardware (GNOME 51, RTX 3060 NVDEC): video/photo cover-fit behind
   icons and panel, switching, daemon survives GUI close, login
   restore, still-frame fallback.
-- **Windows: planned, not yet.** The WorkerW host is a stub; CI
-  compiles the core/GUI for Windows (experimental zip, no wallpaper
-  layer yet).
+- **Windows: working** — verified live on Windows 11 (build 26300):
+  video/photo cover-fit behind icons, tray, autostart opt-in,
+  pause-on-fullscreen, instant restore. Setup wizard installer.
 - **macOS: undecided.**
 
-## Download (v1.0.0)
+## Download (v2.0.0)
 
 From [Releases](https://github.com/HeshamKholef/hk-live-wallpaper/releases):
 
-- **Linux (Debian/Ubuntu, amd64):** `hk-live-wallpaper_1.0.0_amd64.deb`
-  — `sudo apt install ./hk-live-wallpaper_1.0.0_amd64.deb`, log out/in,
+- **Windows:** `HKLiveWallpaper-Setup-2.0.0.exe` — setup wizard
+  (license agree, readme, install location, uninstaller), per-user,
+  no admin. Unsigned, so SmartScreen may warn: More info → Run anyway.
+- **Linux (Debian/Ubuntu, amd64):** `hk-live-wallpaper_2.0.0_amd64.deb`
+  — `sudo apt install ./hk-live-wallpaper_2.0.0_amd64.deb`, log out/in,
   `gnome-extensions enable hk-live-wallpaper@hotshells.net`, open the app.
-- **Linux tarball:** `hk-live-wallpaper-1.0.0-linux-x64.tar.gz` + `install.sh`.
-- **GNOME extension only:** `hk-live-wallpaper@hotshells.net.shell-extension.zip`.
-- **Windows (experimental):** `hk-live-wallpaper-1.0.0-windows-x64-experimental.zip`
-  — GUI/vault only; WorkerW wallpaper layer not implemented yet, unsigned
-  (SmartScreen may warn).
-
+- `SHA256SUMS.txt` verifies both downloads.
 
 ---
 
